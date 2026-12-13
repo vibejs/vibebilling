@@ -274,6 +274,30 @@ describe("listeners and webhook", () => {
     expect(seen).toEqual(["cs_test"]);
   });
 
+  it("skips listeners that already finished a redelivered event", async () => {
+    const billing = new Billing({ secretKey: "sk_test", webhookSecret: SECRET });
+    const runs: string[] = [];
+    let failing = true;
+    billing.on("invoice.paid", () => {
+      runs.push("grant");
+    });
+    billing.on("invoice.paid", () => {
+      runs.push("email");
+      if (failing) throw new Error("mail down");
+    });
+    const paid = (id: string) => ({ id, type: "invoice.paid", data: { object: { id: "in_1" } } });
+    await expect(billing.publish(paid("evt_1"))).rejects.toThrow("mail down");
+    failing = false;
+    await billing.publish(paid("evt_1"));
+    expect(runs).toEqual(["grant", "email", "email"]);
+    await billing.publish(paid("evt_1"));
+    expect(runs).toEqual(["grant", "email", "email"]);
+    for (let i = 0; i < 1000; i++) await billing.publish(paid(`evt_x${i}`));
+    runs.length = 0;
+    await billing.publish(paid("evt_1"));
+    expect(runs).toEqual(["grant", "email"]);
+  });
+
   it("serves the webhook and maps a bad signature to 400", async () => {
     const billing = new Billing({ secretKey: "sk_test", webhookSecret: SECRET });
     @Module({ imports: [BillingModule.forRoot({ secretKey: "sk_test", webhookSecret: SECRET })] })

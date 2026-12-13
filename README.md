@@ -12,7 +12,7 @@ pnpm add @usevibejs/billing @usevibejs/server @usevibejs/contract
 
 ## Quick start
 
-`BillingModule.forRoot` creates Checkout sessions and verifies Stripe webhooks. Listeners are typed by event name. `RequireEntitlement` reads the application's `ENTITLEMENTS` provider. It does not grant access by itself and it is not an auth guard.
+`BillingModule.forRoot` creates Checkout sessions and verifies Stripe webhooks. Listeners are typed by event name. Stripe redelivers an event when a listener throws; listeners that already finished that event id are skipped. This record lives in memory for the last 1000 events, so after a restart or on a second instance a redelivered event runs its listeners again: keep listeners idempotent. `RequireEntitlement` reads the application's `ENTITLEMENTS` provider. It does not grant access by itself and it is not an auth guard.
 
 ```ts
 import { BillingModule, RequireEntitlement, ENTITLEMENTS } from "@usevibejs/billing";
