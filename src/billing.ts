@@ -11,6 +11,8 @@ const REMEMBERED_EVENTS = 1000;
 export interface BillingOptions {
   readonly secretKey: string;
   readonly webhookSecret: string;
+  /** The origins that a success or cancel URL may have. `createCheckoutSession` needs them. */
+  readonly origins?: readonly string[];
   readonly fetch?: typeof fetch;
   readonly toleranceSec?: number;
 }
@@ -19,6 +21,7 @@ export interface BillingOptions {
 export class Billing {
   private readonly secretKey: string;
   private readonly webhookSecret: string;
+  private readonly origins: readonly string[] | undefined;
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly toleranceSec: number | undefined;
   private readonly listeners = new Map<string, Set<Listener>>();
@@ -28,6 +31,7 @@ export class Billing {
   constructor(options: BillingOptions) {
     this.secretKey = options.secretKey;
     this.webhookSecret = options.webhookSecret;
+    this.origins = options.origins;
     this.fetchImpl = options.fetch;
     this.toleranceSec = options.toleranceSec;
   }
@@ -49,6 +53,7 @@ export class Billing {
   createCheckoutSession(input: CheckoutInput): Promise<{ id: string; url: string }> {
     return createCheckoutSession({
       secretKey: this.secretKey,
+      origins: this.origins,
       input,
       fetch: this.fetchImpl,
     });
