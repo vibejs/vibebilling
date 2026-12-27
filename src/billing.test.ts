@@ -561,9 +561,9 @@ describe("webhookError", () => {
     expect(() => webhookError(new BillingError(BILLING_SIGNATURE_INVALID, "bad"))).toThrow(
       HttpError,
     );
-    expect(() => webhookError(new BillingError(BILLING_INVALID_CONFIG, "bad"))).toThrow(
-      BillingError,
-    );
+    const other = new BillingError(BILLING_INVALID_CONFIG, "bad");
+    expect(() => webhookError(other)).toThrow(other);
+    expect(String(other)).toBe("BillingError: [BILLING_INVALID_CONFIG] bad");
     expect(() => webhookError(new Error("boom"))).toThrow(/boom/);
   });
 });
