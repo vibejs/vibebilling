@@ -11,11 +11,23 @@ export interface SignatureInput {
   readonly now?: number;
 }
 
+/** With `NaN` or `Infinity` the check of the timestamp would never fail. */
+export function assertTolerance(toleranceSec: number): void {
+  if (!Number.isFinite(toleranceSec) || toleranceSec < 0) {
+    throw new BillingError(
+      BILLING_INVALID_CONFIG,
+      `toleranceSec must be a number of seconds, not ${toleranceSec}.`,
+    );
+  }
+}
+
 /** Checks a Stripe `Stripe-Signature` header and returns the event. No live API call. */
 export function verifyStripeSignature(input: SignatureInput): StripeEvent {
   if (input.secret.trim() === "") {
     throw new BillingError(BILLING_INVALID_CONFIG, "Webhook secret is required.");
   }
+  const tolerance = input.toleranceSec ?? 300;
+  assertTolerance(tolerance);
   const parts = headerParts(input.header ?? "");
   const timestamp = parts.get("t")?.[0];
   const signatures = parts.get("v1") ?? [];
@@ -23,8 +35,7 @@ export function verifyStripeSignature(input: SignatureInput): StripeEvent {
     throw new BillingError(BILLING_SIGNATURE_INVALID, "Stripe signature is missing.");
   }
   const now = input.now ?? Math.floor(Date.now() / 1000);
-  const tolerance = input.toleranceSec ?? 300;
-  if (Math.abs(now - Number(timestamp)) > tolerance) {
+  if (!(Math.abs(now - Number(timestamp)) <= tolerance)) {
     throw new BillingError(
       BILLING_SIGNATURE_INVALID,
       "Stripe signature is outside the tolerance window.",

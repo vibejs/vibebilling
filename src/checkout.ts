@@ -18,6 +18,8 @@ export interface CheckoutInput {
 export interface CheckoutClient {
   readonly secretKey: string;
   readonly input: CheckoutInput;
+  /** The origins that the success and the cancel URL may have, such as `https://app.example`. */
+  readonly origins?: readonly string[];
   readonly fetch?: typeof fetch;
   readonly baseUrl?: string;
   readonly apiVersion?: string;
@@ -36,11 +38,15 @@ export async function createCheckoutSession(
   if (input.price.trim() === "") {
     throw new BillingError(BILLING_INVALID_CHECKOUT, "Checkout needs a price.");
   }
-  if (input.successUrl.trim() === "") {
-    throw new BillingError(BILLING_INVALID_CHECKOUT, "Checkout needs a success URL.");
-  }
-  if (input.cancelUrl.trim() === "") {
-    throw new BillingError(BILLING_INVALID_CHECKOUT, "Checkout needs a cancel URL.");
+  // The URLs often come from a request, and Stripe sends the customer there after the payment.
+  for (const url of [input.successUrl, input.cancelUrl]) {
+    const origin = URL.parse(url)?.origin;
+    if (origin === undefined || !options.origins?.includes(origin)) {
+      throw new BillingError(
+        BILLING_INVALID_CHECKOUT,
+        `Checkout refuses the return URL "${url}". Its origin must be one of the option origins.`,
+      );
+    }
   }
   const body = new URLSearchParams();
   body.set("mode", input.mode ?? "payment");

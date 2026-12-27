@@ -18,10 +18,22 @@ pnpm add @usevibejs/billing @usevibejs/server @usevibejs/contract
 
 ```ts
 import { BillingModule, RequireEntitlement, ENTITLEMENTS } from "@usevibejs/billing";
+import { inject } from "@usevibejs/server";
 
-BillingModule.forRoot({ secretKey, webhookSecret });
+BillingModule.forRoot(() => {
+  const config = inject(AppConfig);
+  return {
+    secretKey: config.STRIPE_SECRET_KEY,
+    webhookSecret: config.STRIPE_WEBHOOK_SECRET,
+    origins: [config.APP_ORIGIN],
+  };
+});
 RequireEntitlement("pro");
 ```
+
+The function runs when the server starts, so loading the modules needs no keys. `AppConfig` is the class from `defineConfig()` of vibe.js, which a global module provides. `forRoot()` also takes the options themselves.
+
+`origins` lists where Stripe may send the customer after the payment, for example `https://app.example`. A Checkout session with another success or cancel URL is refused.
 
 Unit tests verify a fixed HMAC vector. They do not use a live Stripe key.
 
