@@ -14,7 +14,7 @@ pnpm add @usevibejs/billing @usevibejs/server @usevibejs/contract
 
 ## Quick start
 
-`BillingModule.forRoot` creates Checkout sessions and verifies Stripe webhooks. Listeners are typed by event name. `RequireEntitlement` reads the application's `ENTITLEMENTS` provider. It does not grant access by itself and it is not an auth guard.
+`BillingModule.forRoot` creates Checkout sessions and verifies Stripe webhooks. Listeners are typed by event name. `RequireEntitlement` reads the application's `ENTITLEMENTS` provider. It is not an auth guard, so a route needs your own guard for its `access` too: `@UseGuards(SessionGuard, RequireEntitlement("pro"))`.
 
 ```ts
 import { BillingModule, RequireEntitlement, ENTITLEMENTS } from "@usevibejs/billing";

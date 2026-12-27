@@ -10,6 +10,7 @@ import {
   UseGuards,
   inject,
   token,
+  type CanActivate,
   type RequestContext,
 } from "@usevibejs/server";
 import { VibeFactory } from "@usevibejs/server";
@@ -488,6 +489,36 @@ describe("listeners and webhook", () => {
     expect(billing).toBeInstanceOf(Billing);
   });
 
+  it("refuses a body over the limit of vibe.js before it checks the signature", async () => {
+    @Module({ imports: [BillingModule.forRoot({ secretKey: "sk_test", webhookSecret: SECRET })] })
+    class AppModule {}
+    const app = await VibeFactory.create(AppModule, {
+      logger: new JsonLogger({ level: "silent" }),
+    });
+    const { url } = await app.listen(0, "127.0.0.1");
+    const send = async (size: number, init: RequestInit = {}) => {
+      const body = new Blob([new Uint8Array(size)]);
+      // A stream has no Content-Length, so the server has to count.
+      const request = { method: "POST", body: init.duplex ? body.stream() : body, ...init };
+      return (await fetch(new URL("/billing/webhook", url), request)).status;
+    };
+    const limit = 1_048_576;
+    expect(await send(limit)).toBe(400);
+    expect(await send(limit + 1)).toBe(413);
+    expect(await send(limit + 1, { duplex: "half" })).toBe(413);
+    const headers = { "content-type": "multipart/form-data; boundary=x" };
+    expect(await send(limit + 1, { headers })).toBe(413);
+    await app.close();
+  });
+
+  it("does not start when forRoot() is missing", async () => {
+    @Module({ imports: [BillingModule] })
+    class AppModule {}
+    await expect(
+      VibeFactory.create(AppModule, { logger: new JsonLogger({ level: "silent" }) }),
+    ).rejects.toMatchObject({ code: expect.stringMatching(/9311$/) });
+  });
+
   it("reads and checks the module options when the server starts", async () => {
     const SECRET_KEY = token<string>("SECRET_KEY");
     const create = (options: object = {}) => {
@@ -540,6 +571,7 @@ describe("webhookError", () => {
 describe("RequireEntitlement", () => {
   const area = defineContract("/area", {
     get: get("/", {
+      access: "user",
       response: v.object({ ok: v.literal(true) }),
       errors: { [BILLING_ENTITLEMENT_REQUIRED]: 403 },
     }),
@@ -551,8 +583,15 @@ describe("RequireEntitlement", () => {
         return Promise.resolve(ctx.req.headers.get("x-plan") === entitlement);
       }
     }
+    class SessionGuard implements CanActivate {
+      static readonly access = "user";
+
+      canActivate(): boolean {
+        return true;
+      }
+    }
     @Controller(area)
-    @UseGuards(RequireEntitlement("pro"))
+    @UseGuards(SessionGuard, RequireEntitlement("pro"))
     class AreaController {
       @Handle(area.get)
       get(): { ok: true } {

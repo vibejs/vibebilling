@@ -58,6 +58,8 @@ function checked(options: BillingOptions): BillingOptions {
 /** Provides `Billing` and `POST /billing/webhook`. Entitlements come from the application. */
 @Module({})
 export class BillingModule {
+  static readonly requiresForRoot = true;
+
   /** A function runs when the server starts, so it can read the environment and `inject()`. */
   static forRoot(options: BillingOptions | (() => BillingOptions)): DynamicModule {
     return {
