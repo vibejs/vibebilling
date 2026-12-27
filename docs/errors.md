@@ -4,8 +4,8 @@ These codes belong to `@usevibejs/billing`. The `VIBE` series belongs to the vib
 
 | Code                           | Meaning                                                                      |
 | ------------------------------ | ---------------------------------------------------------------------------- |
-| `BILLING_INVALID_CONFIG`       | Thrown when a Stripe secret, webhook secret, or entitlement name is missing. |
-| `BILLING_INVALID_CHECKOUT`     | Thrown when price, success URL, or cancel URL is missing.                    |
+| `BILLING_INVALID_CONFIG`       | Thrown when a secret, another option, or a name is missing or is not usable. |
+| `BILLING_INVALID_CHECKOUT`     | Thrown when the price is missing, or a return URL has no allowed origin.     |
 | `BILLING_CHECKOUT_FAILED`      | Thrown when Stripe rejects the session or returns no id and url.             |
 | `BILLING_SIGNATURE_INVALID`    | HTTP 400 when the webhook signature, timestamp, or payload is not valid.     |
 | `BILLING_EVENT_UNHANDLED`      | Thrown when a Stripe event has no listener. The webhook route answers 500.   |

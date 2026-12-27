@@ -8,6 +8,8 @@ import {
   JsonLogger,
   Module,
   UseGuards,
+  inject,
+  token,
   type RequestContext,
 } from "@usevibejs/server";
 import { VibeFactory } from "@usevibejs/server";
@@ -118,6 +120,17 @@ describe("verifyStripeSignature", () => {
     ).toThrow(/not an event/);
   });
 
+  it("refuses a tolerance or a clock that would accept every timestamp", () => {
+    const input = { payload: PAYLOAD, header: signed(PAYLOAD), secret: SECRET };
+    const now = Number(TIMESTAMP) + 86_400;
+    for (const toleranceSec of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+      expect(() => verifyStripeSignature({ ...input, now, toleranceSec })).toThrow(
+        expect.objectContaining({ code: BILLING_INVALID_CONFIG }),
+      );
+    }
+    expect(() => verifyStripeSignature({ ...input, now: Number.NaN })).toThrow(/tolerance/);
+  });
+
   it("uses the clock and the default tolerance", () => {
     vi.useFakeTimers();
     vi.setSystemTime(Number(TIMESTAMP) * 1000);
@@ -156,9 +169,10 @@ describe("isStripeEvent", () => {
 describe("createCheckoutSession", () => {
   const input = {
     price: "price_123",
-    successUrl: "https://app.example/ok",
+    successUrl: "https://app.example/ok?session={CHECKOUT_SESSION_ID}",
     cancelUrl: "https://app.example/no",
   };
+  const origins = ["https://app.example"];
 
   it("posts a checkout session and reads the url", async () => {
     const fetchImpl = vi.fn<
@@ -170,6 +184,7 @@ describe("createCheckoutSession", () => {
     });
     const session = await createCheckoutSession({
       secretKey: "sk_test",
+      origins,
       input: {
         ...input,
         mode: "subscription",
@@ -185,6 +200,7 @@ describe("createCheckoutSession", () => {
     const billing = new Billing({
       secretKey: "sk_test",
       webhookSecret: "whsec_test_secret",
+      origins,
       fetch: fetchImpl,
     });
     await expect(billing.createCheckoutSession(input)).resolves.toEqual({
@@ -193,6 +209,7 @@ describe("createCheckoutSession", () => {
     });
     const params = new URLSearchParams(String(fetchImpl.mock.calls[0]?.[1]?.body));
     expect(params.get("mode")).toBe("subscription");
+    expect(params.get("success_url")).toBe(input.successUrl);
     expect(params.get("line_items[0][quantity]")).toBe("2");
     expect(params.get("customer_email")).toBe("a@example.com");
     expect(params.get("client_reference_id")).toBe("org_1");
@@ -208,7 +225,7 @@ describe("createCheckoutSession", () => {
       return Response.json({ id: "cs_1", url: "https://stripe.example/c" });
     });
     vi.stubGlobal("fetch", fetchImpl);
-    await expect(createCheckoutSession({ secretKey: "sk_test", input })).resolves.toEqual({
+    await expect(createCheckoutSession({ secretKey: "sk_test", origins, input })).resolves.toEqual({
       id: "cs_1",
       url: "https://stripe.example/c",
     });
@@ -222,7 +239,9 @@ describe("createCheckoutSession", () => {
       "stripe-version": "2024-11-20.acacia",
     });
     fetchImpl.mockResolvedValueOnce(new Response("no", { status: 402 }));
-    await expect(createCheckoutSession({ secretKey: "sk_test", input })).rejects.toMatchObject({
+    await expect(
+      createCheckoutSession({ secretKey: "sk_test", origins, input }),
+    ).rejects.toMatchObject({
       code: BILLING_CHECKOUT_FAILED,
     });
     for (const body of [
@@ -234,24 +253,45 @@ describe("createCheckoutSession", () => {
       { id: "cs", url: "" },
     ]) {
       fetchImpl.mockResolvedValueOnce(Response.json(body));
-      await expect(createCheckoutSession({ secretKey: "sk_test", input })).rejects.toMatchObject({
+      await expect(
+        createCheckoutSession({ secretKey: "sk_test", origins, input }),
+      ).rejects.toMatchObject({
         code: BILLING_CHECKOUT_FAILED,
       });
     }
-    await expect(createCheckoutSession({ secretKey: "  ", input })).rejects.toMatchObject({
+    await expect(createCheckoutSession({ secretKey: "  ", origins, input })).rejects.toMatchObject({
       code: BILLING_INVALID_CONFIG,
     });
     await expect(
-      createCheckoutSession({ secretKey: "sk", input: { ...input, price: " " } }),
+      createCheckoutSession({ secretKey: "sk", origins, input: { ...input, price: " " } }),
     ).rejects.toMatchObject({
       code: BILLING_INVALID_CHECKOUT,
     });
-    await expect(
-      createCheckoutSession({ secretKey: "sk", input: { ...input, successUrl: " " } }),
-    ).rejects.toMatchObject({ code: BILLING_INVALID_CHECKOUT });
-    await expect(
-      createCheckoutSession({ secretKey: "sk", input: { ...input, cancelUrl: " " } }),
-    ).rejects.toMatchObject({ code: BILLING_INVALID_CHECKOUT });
+  });
+
+  it("sends the customer back only to an allowed origin", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}));
+    const options = { secretKey: "sk_test", webhookSecret: SECRET, fetch: fetchImpl };
+    const billing = new Billing({ ...options, origins });
+    for (const url of [
+      "",
+      "/ok",
+      "https://app.example.evil.test/ok",
+      "https://app.example@evil.test/ok",
+      "http://app.example/ok",
+      "javascript:alert(1)",
+    ]) {
+      for (const changed of [{ successUrl: url }, { cancelUrl: url }]) {
+        await expect(billing.createCheckoutSession({ ...input, ...changed })).rejects.toMatchObject(
+          { code: BILLING_INVALID_CHECKOUT },
+        );
+      }
+    }
+    await expect(new Billing(options).createCheckoutSession(input)).rejects.toMatchObject({
+      code: BILLING_INVALID_CHECKOUT,
+      message: expect.stringContaining("origins"),
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 
@@ -446,12 +486,42 @@ describe("listeners and webhook", () => {
     expect(await bad.json()).toMatchObject({ code: BILLING_SIGNATURE_INVALID });
     await app.close();
     expect(billing).toBeInstanceOf(Billing);
-    expect(() => BillingModule.forRoot({ secretKey: " ", webhookSecret: SECRET })).toThrow(
-      expect.objectContaining({ code: BILLING_INVALID_CONFIG }),
-    );
-    expect(() => BillingModule.forRoot({ secretKey: "sk", webhookSecret: " " })).toThrow(
-      expect.objectContaining({ code: BILLING_INVALID_CONFIG }),
-    );
+  });
+
+  it("reads and checks the module options when the server starts", async () => {
+    const SECRET_KEY = token<string>("SECRET_KEY");
+    const create = (options: object = {}) => {
+      @Module({
+        global: true,
+        providers: [{ provide: SECRET_KEY, useValue: "sk_test" }],
+        exports: [SECRET_KEY],
+      })
+      class ConfigModule {}
+      const billing = BillingModule.forRoot(() => ({
+        secretKey: inject(SECRET_KEY),
+        webhookSecret: SECRET,
+        origins: ["https://app.example"],
+        toleranceSec: 60,
+        ...options,
+      }));
+      @Module({ imports: [ConfigModule, billing] })
+      class AppModule {}
+      return VibeFactory.create(AppModule, { logger: new JsonLogger({ level: "silent" }) });
+    };
+    const app = await create();
+    expect(app.get(BILLING)).toBeInstanceOf(Billing);
+    await app.close();
+    for (const options of [
+      { secretKey: " " },
+      { webhookSecret: " " },
+      { toleranceSec: Number.NaN },
+      { origins: ["app.example"] },
+      { origins: ["https://app.example/"] },
+    ]) {
+      await expect(create(options)).rejects.toMatchObject({
+        cause: expect.objectContaining({ code: BILLING_INVALID_CONFIG }),
+      });
+    }
   });
 });
 

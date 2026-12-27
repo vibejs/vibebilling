@@ -13,6 +13,7 @@ import { Billing, type BillingOptions } from "./billing.ts";
 import { billingWebhook } from "./contract.ts";
 import { BILLING_INVALID_CONFIG, BillingError } from "./errors.ts";
 import { webhookError } from "./http.ts";
+import { assertTolerance } from "./signature.ts";
 
 /** Inject this for Checkout and webhook listeners. */
 export const BILLING: Token<Billing> = token<Billing>("BILLING");
@@ -35,21 +36,41 @@ class WebhookController {
   }
 }
 
+function checked(options: BillingOptions): BillingOptions {
+  if (options.secretKey.trim() === "" || options.webhookSecret.trim() === "") {
+    throw new BillingError(
+      BILLING_INVALID_CONFIG,
+      "Stripe secret key and webhook secret are required.",
+    );
+  }
+  if (options.toleranceSec !== undefined) assertTolerance(options.toleranceSec);
+  for (const origin of options.origins ?? []) {
+    if (URL.parse(origin)?.origin !== origin) {
+      throw new BillingError(
+        BILLING_INVALID_CONFIG,
+        `"${origin}" is not an origin such as https://app.example.`,
+      );
+    }
+  }
+  return options;
+}
+
 /** Provides `Billing` and `POST /billing/webhook`. Entitlements come from the application. */
 @Module({})
 export class BillingModule {
-  static forRoot(options: BillingOptions): DynamicModule {
-    if (options.secretKey.trim() === "" || options.webhookSecret.trim() === "") {
-      throw new BillingError(
-        BILLING_INVALID_CONFIG,
-        "Stripe secret key and webhook secret are required.",
-      );
-    }
+  /** A function runs when the server starts, so it can read the environment and `inject()`. */
+  static forRoot(options: BillingOptions | (() => BillingOptions)): DynamicModule {
     return {
       module: BillingModule,
       global: true,
       controllers: [WebhookController],
-      providers: [{ provide: BILLING, useValue: new Billing(options) }],
+      providers: [
+        {
+          provide: BILLING,
+          useFactory: () =>
+            new Billing(checked(typeof options === "function" ? options() : options)),
+        },
+      ],
       exports: [BILLING],
     };
   }
