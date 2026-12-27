@@ -1,7 +1,7 @@
 {
   "name": "@usevibejs/billing",
   "version": "0.1.0",
-  "description": "Stripe Checkout sessions, signed webhooks, and entitlement guards for vibe.js.",
+  "description": "Stripe Checkout sessions, signed webhooks, and entitlement guards for vibe.js. Experimental.",
   "keywords": [
     "typescript",
     "vibejs"
