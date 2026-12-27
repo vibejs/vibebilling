@@ -192,7 +192,7 @@ catalogs:
       specifier: 7.0.2
       version: 7.0.2
     valibot:
-      specifier: 1.5.0
+      specifier: ^1.5.0
       version: 1.5.0
     vitest:
       specifier: 5.0.5
