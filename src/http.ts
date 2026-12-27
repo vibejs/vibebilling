@@ -1,10 +1,16 @@
 import { HttpError } from "@usevibejs/server";
-import { BILLING_SIGNATURE_INVALID, BillingError } from "./errors.ts";
+import { BILLING_EVENT_RUNNING, BILLING_SIGNATURE_INVALID, BillingError } from "./errors.ts";
 
-/** Maps a signature failure to the route's declared HTTP error and lets every other error through. */
+const STATUS: Readonly<Record<string, number>> = {
+  [BILLING_SIGNATURE_INVALID]: 400,
+  [BILLING_EVENT_RUNNING]: 409,
+};
+
+/** Maps the errors that the route declares to HTTP errors and lets every other error through. */
 export function webhookError(error: unknown): never {
-  if (error instanceof BillingError && error.code === BILLING_SIGNATURE_INVALID) {
-    throw new HttpError(400, BILLING_SIGNATURE_INVALID, error.message, { cause: error });
+  const status = error instanceof BillingError ? STATUS[error.code] : undefined;
+  if (error instanceof BillingError && status !== undefined) {
+    throw new HttpError(status, error.code, error.message, { cause: error });
   }
   throw error;
 }
