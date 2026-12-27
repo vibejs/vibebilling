@@ -12,7 +12,6 @@ import {
 import { Billing, type BillingOptions } from "./billing.ts";
 import { billingWebhook } from "./contract.ts";
 import { BILLING_INVALID_CONFIG, BillingError } from "./errors.ts";
-import type { StripeEvent } from "./event.ts";
 import { webhookError } from "./http.ts";
 import { assertTolerance } from "./signature.ts";
 
@@ -26,13 +25,13 @@ class WebhookController {
   @Handle(billingWebhook.receive)
   async receive(ctx: Ctx<typeof billingWebhook.receive>): Promise<{ received: true }> {
     const payload = await ctx.req.text();
-    let event: StripeEvent;
     try {
-      event = this.billing.verify(payload, ctx.req.headers.get("stripe-signature"));
+      await this.billing.publish(
+        this.billing.verify(payload, ctx.req.headers.get("stripe-signature")),
+      );
     } catch (error) {
       webhookError(error);
     }
-    await this.billing.publish(event);
     return { received: true };
   }
 }

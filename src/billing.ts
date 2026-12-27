@@ -1,12 +1,15 @@
 import { createCheckoutSession, type CheckoutInput } from "./checkout.ts";
+import {
+  BILLING_EVENT_RUNNING,
+  BILLING_EVENT_UNHANDLED,
+  BILLING_INVALID_CONFIG,
+  BillingError,
+} from "./errors.ts";
+import { memoryEventStore, type EventStore } from "./event-store.ts";
 import type { BillingEventMap, StripeEvent } from "./event.ts";
 import { verifyStripeSignature } from "./signature.ts";
 
 type Listener = (event: StripeEvent) => void | Promise<void>;
-
-// shortcut: memory only, so a restart or a second instance runs a retried event's listeners again;
-// add a pluggable store when an app runs more than one instance.
-const REMEMBERED_EVENTS = 1000;
 
 export interface BillingOptions {
   readonly secretKey: string;
@@ -15,6 +18,8 @@ export interface BillingOptions {
   readonly origins?: readonly string[];
   readonly fetch?: typeof fetch;
   readonly toleranceSec?: number;
+  /** Default: the memory of this process. Share a store between servers and restarts. */
+  readonly eventStore?: EventStore;
 }
 
 /** Checkout sessions and typed Stripe event listeners. */
@@ -24,9 +29,8 @@ export class Billing {
   private readonly origins: readonly string[] | undefined;
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly toleranceSec: number | undefined;
-  private readonly listeners = new Map<string, Set<Listener>>();
-  /** For each recent event id, the listeners that finished it. */
-  private readonly finished = new Map<string, Set<Listener>>();
+  private readonly eventStore: EventStore;
+  private readonly listeners = new Map<string, Map<string, Listener>>();
 
   constructor(options: BillingOptions) {
     this.secretKey = options.secretKey;
@@ -34,19 +38,35 @@ export class Billing {
     this.origins = options.origins;
     this.fetchImpl = options.fetch;
     this.toleranceSec = options.toleranceSec;
+    this.eventStore = options.eventStore ?? memoryEventStore();
   }
 
+  /**
+   * Adds a listener. The event store remembers it by `name`, so the name must differ from the other
+   * listeners of `type` and must stay the same when the code changes.
+   */
   on<K extends keyof BillingEventMap>(
     type: K,
+    name: string,
     listener: (event: StripeEvent<K, BillingEventMap[K]>) => void | Promise<void>,
   ): () => void;
-  on(type: string, listener: (event: StripeEvent) => void | Promise<void>): () => void;
-  on(type: string, listener: Listener): () => void {
-    const set = this.listeners.get(type) ?? new Set<Listener>();
-    set.add(listener);
-    this.listeners.set(type, set);
+  on(
+    type: string,
+    name: string,
+    listener: (event: StripeEvent) => void | Promise<void>,
+  ): () => void;
+  on(type: string, name: string, listener: Listener): () => void {
+    const listeners = this.listeners.get(type) ?? new Map<string, Listener>();
+    if (name.trim() === "" || listeners.has(name)) {
+      throw new BillingError(
+        BILLING_INVALID_CONFIG,
+        `Each listener of "${type}" needs a name of its own. "${name}" is empty or in use.`,
+      );
+    }
+    listeners.set(name, listener);
+    this.listeners.set(type, listeners);
     return () => {
-      set.delete(listener);
+      listeners.delete(name);
     };
   }
 
@@ -70,24 +90,35 @@ export class Billing {
   }
 
   /**
-   * Runs the listeners for `event` in order. Stripe redelivers an event after a failure or a
-   * timeout, so a listener that already finished this event id is skipped.
+   * Runs the listeners for `event` in order. Stripe sends an event again after a failure or a
+   * timeout, so a listener that already finished this event is skipped. An event without a listener
+   * is an error, because Stripe never sends an event again after a success.
    */
   async publish(event: StripeEvent): Promise<void> {
     const listeners = this.listeners.get(event.type);
-    if (listeners === undefined) return;
-    let finished = this.finished.get(event.id);
-    if (finished === undefined) {
-      finished = new Set<Listener>();
-      this.finished.set(event.id, finished);
-      if (this.finished.size > REMEMBERED_EVENTS) {
-        this.finished.delete(this.finished.keys().next().value as string);
-      }
+    if (listeners === undefined || listeners.size === 0) {
+      throw new BillingError(
+        BILLING_EVENT_UNHANDLED,
+        `No listener handles the Stripe event "${event.type}". Add one with billing.on(), or remove the event from the endpoint in Stripe.`,
+      );
     }
-    for (const listener of listeners) {
-      if (finished.has(listener)) continue;
-      await listener(event);
-      finished.add(listener);
+    for (const [name, listener] of listeners) {
+      const key = `${event.id}:${name}`;
+      const state = await this.eventStore.start(key);
+      if (state === "finished") continue;
+      if (state === "running") {
+        throw new BillingError(
+          BILLING_EVENT_RUNNING,
+          `The listener "${name}" still works on the event ${event.id}.`,
+        );
+      }
+      try {
+        await listener(event);
+      } catch (error) {
+        await this.eventStore.release(key);
+        throw error;
+      }
+      await this.eventStore.finish(key);
     }
   }
 }

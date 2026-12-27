@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { defineContract, get } from "@usevibejs/contract";
 import {
   Controller,
@@ -15,10 +16,13 @@ import { VibeFactory } from "@usevibejs/server";
 import * as v from "valibot";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Billing } from "./billing.ts";
+import type { EventStore } from "./event-store.ts";
 import { createCheckoutSession } from "./checkout.ts";
 import {
   BILLING_CHECKOUT_FAILED,
   BILLING_ENTITLEMENT_REQUIRED,
+  BILLING_EVENT_RUNNING,
+  BILLING_EVENT_UNHANDLED,
   BILLING_INVALID_CHECKOUT,
   BILLING_INVALID_CONFIG,
   BILLING_SIGNATURE_INVALID,
@@ -292,13 +296,15 @@ describe("createCheckoutSession", () => {
 });
 
 describe("listeners and webhook", () => {
-  it("delivers a typed event and ignores an unsubscribed listener", async () => {
+  const paid = (id: string) => ({ id, type: "invoice.paid", data: { object: { id: "in_1" } } });
+
+  it("delivers a typed event and refuses one without a listener", async () => {
     const billing = new Billing({ secretKey: "sk_test", webhookSecret: SECRET, toleranceSec: 0 });
     const seen: Array<string | null> = [];
-    const stop = billing.on("checkout.session.completed", (event) => {
+    const stop = billing.on("checkout.session.completed", "reference", (event) => {
       seen.push(event.data.object.client_reference_id ?? null);
     });
-    billing.on("checkout.session.completed", async (event) => {
+    billing.on("checkout.session.completed", "id", async (event) => {
       seen.push(event.data.object.id);
     });
     stop();
@@ -306,26 +312,39 @@ describe("listeners and webhook", () => {
       billing.verify(PAYLOAD, `t=${TIMESTAMP},v1=${SIGNATURE}`, Number(TIMESTAMP)),
     );
     expect(seen).toEqual(["cs_test"]);
-    await billing.publish({
-      id: "evt_other",
-      type: "invoice.paid",
-      data: { object: { id: "in_1" } },
+    const unhandled = { code: BILLING_EVENT_UNHANDLED, message: /"invoice\.paid"/ };
+    await expect(billing.publish(paid("evt_1"))).rejects.toMatchObject({
+      code: unhandled.code,
+      message: expect.stringMatching(unhandled.message),
     });
-    expect(seen).toEqual(["cs_test"]);
+    billing.on("invoice.payed", "grant", () => {});
+    await expect(billing.publish(paid("evt_1"))).rejects.toMatchObject({ code: unhandled.code });
+    billing.on("invoice.paid", "grant", () => {})();
+    await expect(billing.publish(paid("evt_1"))).rejects.toMatchObject({ code: unhandled.code });
+  });
+
+  it("refuses two listeners with one name", () => {
+    const billing = new Billing({ secretKey: "sk_test", webhookSecret: SECRET });
+    billing.on("invoice.paid", "grant", () => {});
+    billing.on("checkout.session.completed", "grant", () => {});
+    for (const name of ["grant", " "]) {
+      expect(() => billing.on("invoice.paid", name, () => {})).toThrow(
+        expect.objectContaining({ code: BILLING_INVALID_CONFIG }),
+      );
+    }
   });
 
   it("skips listeners that already finished a redelivered event", async () => {
     const billing = new Billing({ secretKey: "sk_test", webhookSecret: SECRET });
     const runs: string[] = [];
     let failing = true;
-    billing.on("invoice.paid", () => {
+    billing.on("invoice.paid", "grant", () => {
       runs.push("grant");
     });
-    billing.on("invoice.paid", () => {
+    billing.on("invoice.paid", "email", () => {
       runs.push("email");
       if (failing) throw new Error("mail down");
     });
-    const paid = (id: string) => ({ id, type: "invoice.paid", data: { object: { id: "in_1" } } });
     await expect(billing.publish(paid("evt_1"))).rejects.toThrow("mail down");
     failing = false;
     await billing.publish(paid("evt_1"));
@@ -338,6 +357,91 @@ describe("listeners and webhook", () => {
     expect(runs).toEqual(["grant", "email"]);
   });
 
+  it("does not run a listener again while it still works on the event", async () => {
+    const billing = new Billing({ secretKey: "sk_test", webhookSecret: SECRET });
+    let runs = 0;
+    let finish = (): void => {};
+    billing.on("invoice.paid", "grant", () => {
+      runs += 1;
+      return new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    });
+    const first = billing.publish(paid("evt_1"));
+    await vi.waitFor(() => expect(runs).toBe(1));
+    await expect(billing.publish(paid("evt_1"))).rejects.toMatchObject({
+      code: BILLING_EVENT_RUNNING,
+    });
+    finish();
+    await first;
+    await billing.publish(paid("evt_1"));
+    expect(runs).toBe(1);
+  });
+
+  it("shares finished listeners between servers through a store", async () => {
+    vi.useFakeTimers();
+    const database = new DatabaseSync(":memory:");
+    const query = async (statement: string, params: readonly unknown[] = []) =>
+      database.prepare(statement.replaceAll("$", "?")).all(...(params as SQLInputValue[]));
+    await query(`CREATE TABLE billing_events (
+      key TEXT PRIMARY KEY,
+      started_at BIGINT NOT NULL,
+      finished BOOLEAN NOT NULL DEFAULT FALSE
+    )`);
+    // The recipe of the README.
+    const eventStore: EventStore = {
+      async start(key) {
+        const now = Date.now();
+        const started = await query(
+          `INSERT INTO billing_events (key, started_at) VALUES ($1, $2)
+           ON CONFLICT (key) DO UPDATE SET started_at = excluded.started_at
+           WHERE NOT billing_events.finished AND billing_events.started_at < $3
+           RETURNING key`,
+          [key, now, now - 10 * 60_000],
+        );
+        if (started.length > 0) return "started";
+        const rows = await query("SELECT finished FROM billing_events WHERE key = $1", [key]);
+        return rows[0]?.["finished"] ? "finished" : "running";
+      },
+      async finish(key) {
+        await query("UPDATE billing_events SET finished = TRUE WHERE key = $1", [key]);
+      },
+      async release(key) {
+        await query("DELETE FROM billing_events WHERE key = $1", [key]);
+      },
+    };
+    const runs: string[] = [];
+    const server = (name: string, email: () => void | Promise<void>): Billing => {
+      const billing = new Billing({ secretKey: "sk_test", webhookSecret: SECRET, eventStore });
+      billing.on("invoice.paid", "grant", () => {
+        runs.push(`${name} grant`);
+      });
+      billing.on("invoice.paid", "email", () => {
+        runs.push(`${name} email`);
+        return email();
+      });
+      return billing;
+    };
+    const failing = server("a", () => {
+      throw new Error("mail down");
+    });
+    await expect(failing.publish(paid("evt_1"))).rejects.toThrow("mail down");
+    const working = server("b", () => {});
+    await working.publish(paid("evt_1"));
+    await working.publish(paid("evt_1"));
+    expect(runs).toEqual(["a grant", "a email", "b email"]);
+
+    runs.length = 0;
+    void server("lost", () => new Promise(() => {})).publish(paid("evt_2"));
+    await vi.waitFor(() => expect(runs).toEqual(["lost grant", "lost email"]));
+    await expect(working.publish(paid("evt_2"))).rejects.toMatchObject({
+      code: BILLING_EVENT_RUNNING,
+    });
+    vi.advanceTimersByTime(10 * 60_000 + 1);
+    await working.publish(paid("evt_2"));
+    expect(runs).toEqual(["lost grant", "lost email", "b email"]);
+  });
+
   it("serves the webhook and maps a bad signature to 400", async () => {
     const billing = new Billing({ secretKey: "sk_test", webhookSecret: SECRET });
     @Module({ imports: [BillingModule.forRoot({ secretKey: "sk_test", webhookSecret: SECRET })] })
@@ -345,19 +449,33 @@ describe("listeners and webhook", () => {
     const app = await VibeFactory.create(AppModule, {
       logger: new JsonLogger({ level: "silent" }),
     });
-    const refs: Array<string | null | undefined> = [];
-    app.get(BILLING).on("checkout.session.completed", (event) => {
-      refs.push(event.data.object.client_reference_id);
-    });
     vi.useFakeTimers();
     vi.setSystemTime(Number(TIMESTAMP) * 1000);
-    const ok = await app.request("/billing/webhook", {
-      method: "POST",
-      headers: { "stripe-signature": `t=${TIMESTAMP},v1=${SIGNATURE}` },
-      body: PAYLOAD,
+    const deliver = () =>
+      app.request("/billing/webhook", {
+        method: "POST",
+        headers: { "stripe-signature": `t=${TIMESTAMP},v1=${SIGNATURE}` },
+        body: PAYLOAD,
+      });
+    expect((await deliver()).status).toBe(500);
+    const refs: Array<string | null | undefined> = [];
+    let finish = (): void => {};
+    app.get(BILLING).on("checkout.session.completed", "grant", async (event) => {
+      refs.push(event.data.object.client_reference_id);
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
     });
+    const first = deliver();
+    await vi.waitFor(() => expect(refs).toHaveLength(1));
+    const second = await deliver();
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ code: BILLING_EVENT_RUNNING });
+    finish();
+    const ok = await first;
     expect(ok.status).toBe(200);
     expect(await ok.json()).toEqual({ received: true });
+    expect((await deliver()).status).toBe(200);
     expect(refs).toEqual(["org_1"]);
     const bad = await app.request("/billing/webhook", {
       method: "POST",
